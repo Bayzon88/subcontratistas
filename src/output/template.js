@@ -9,7 +9,8 @@
  * A..R, we write FIVE columns (V/W/AG/AH/AI) as JS-computed literal values because their
  * template formulas were anchored on `TODAY()`, and we regenerate the TWELVE remaining
  * computed columns (S/T/U/X/Y/Z/AA/AB/AC/AD/AE/AF) as per-cell Excel formulas taken
- * verbatim from `xl/tables/table1.xml`. Then `output/ooxml.js` resizes `Tabla2` and sets
+ * verbatim from `xl/tables/table1.xml`. Last comes `Folder` (AJ), a plain data column
+ * holding the subcontratista folder each row was read from. Then `output/ooxml.js` resizes `Tabla2` and sets
  * `refreshOnLoad`/`fullCalcOnLoad`. xlsx-populate never parses the pivot parts, the table
  * part or the theme, so they survive byte-identical - that is the whole reason Option D
  * works and the reason this module must not be ported to ExcelJS or SheetJS CE.
@@ -53,7 +54,8 @@
  * sheet. One added or removed key shifted the whole table by one, with no error. Here
  * every value is placed through a `Map<canonicalHeader, columnNumber>` built from
  * `columns.js` for A..R and from the `<tableColumn name>` entries of `table1.xml` for the
- * five literal columns, which sit at NON-CONTIGUOUS positions (V, W, AG, AH, AI). The two
+ * five literal columns, which sit at NON-CONTIGUOUS positions (V, W, AG, AH, AI), and for
+ * Folder (AJ). The two
  * sources are cross-checked at load: if `columns.js` and the template ever disagree about
  * the name at a position, this module throws instead of writing a shifted table.
  *
@@ -67,7 +69,7 @@
  * COST (05 Phase 3, "Budget ~1 GB RSS and ~2.5 s")
  * -----------------------------------------------
  * Measured on template-v2: ~110 ms to open (the old 43.9 MB `sheet4.xml` took 912 ms),
- * then roughly 0.25 ms per data row to build and serialize 35 cells. A 5,000-row run
+ * then roughly 0.25 ms per data row to build and serialize 36 cells. A 5,000-row run
  * lands near 2 s and several hundred MB of RSS. THE PIPELINE CANNOT RUN CONCURRENTLY -
  * `config.ALLOW_CONCURRENT_RUNS` is false and the Phase 5 job runner must enforce it.
  */
@@ -78,7 +80,7 @@ const JSZip = require("jszip");
 const XlsxPopulate = require("xlsx-populate");
 
 const config = require("../config");
-const { CANONICAL, DATE_COLUMNS, TEXT_ID_COLUMNS } = require("../pipeline/columns");
+const { CANONICAL, DATE_COLUMNS, TEXT_ID_COLUMNS, FOLDER_COLUMN } = require("../pipeline/columns");
 const { SEVERITY, CODE, IssueList } = require("../pipeline/issues");
 const { parsePeriod } = require("../pipeline/period");
 const { dateToSerial, MIN_SERIAL, MAX_SERIAL } = require("../pipeline/dates");
@@ -128,6 +130,43 @@ const MAX_DATA_ROWS = EXCEL_MAX_ROWS - 1;
 
 /** Values that must never reach a cell (AC 11, AC 12; BUG-18, BUG-20). */
 const FORBIDDEN_LITERALS = Object.freeze(["undefined", "NaN", "null", "Infinity", "-Infinity"]);
+
+/** XML 1.0 forbids the C0 controls other than TAB, LF and CR, and U+FFFE/U+FFFF. */
+const XML_ILLEGAL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
+
+/**
+ * The Folder value for one record: the subcontratista folder its row was read from.
+ *
+ * `provenance.subcontratista` is pipeline/zip.js's `folder.name`, so a row from
+ * `ZION/lista.xlsx` says "ZION" - and a wrapper folder at the top of the zip has already
+ * been descended, so it never shows up here instead. For a workbook dropped loose at the
+ * zip root there is no folder, and zip.js names the subcontratista after the file stem;
+ * that same stem is used here, so the Cuadro agrees with the run report about who sent it.
+ *
+ * Dedupe never merges rows - each kept record carries its own original provenance - so
+ * this is always the true source of THE ROW IT SITS ON. Returns null for "no value"; never
+ * "", which the structural gate rejects anywhere inside the table.
+ *
+ * The name comes from the filesystem, not from a cell, so nothing upstream has cleaned it:
+ *  - NFC, so a folder zipped on macOS (decomposed accents) and the same folder zipped on
+ *    Windows are ONE value in the AutoFilter and in the pivots, not two that look alike;
+ *  - XML-illegal control characters become spaces. xlsx-populate writes strings raw, and a
+ *    single U+0007 in sharedStrings.xml makes the part unreadable - Excel's repair prompt,
+ *    on a compliance deliverable. Windows forbids these in names; a zip entry does not;
+ *  - whitespace collapses, so "ACME  SAC" and "ACME SAC" are not two filter values.
+ */
+function folderOf(record) {
+    const prov = record && record.provenance;
+    const raw = prov ? prov.subcontratista : null;
+    if (raw === null || raw === undefined) return null;
+    const s = String(raw)
+        .normalize("NFC")
+        .replace(XML_ILLEGAL, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    if (s === "" || FORBIDDEN_LITERALS.includes(s)) return null;
+    return s;
+}
 
 /* ------------------------------------------------------------------ *
  * Errors
@@ -312,15 +351,36 @@ function buildPlan(layout) {
         .filter(c => c.formula !== null && !literalNames.has(c.name))
         .map(c => ({ name: c.name, column: c }));
 
-    // The 18 + 5 + 12 = 35 arithmetic, asserted rather than assumed.
-    const accounted = raw.length + literals.length + formulas.length;
+    // AJ: Folder, the provenance column. A plain data column located by name, with no
+    // formula, and required to be LAST: appended after every existing column, it moves
+    // none of them and none of the field positions saved in the pivot cache (columns.js).
+    const folderCol = layout.byName.get(FOLDER_COLUMN);
+    if (!folderCol) {
+        fail(TEMPLATE_ERROR.COLUMN_DRIFT,
+            `${layout.tableName} no tiene la columna ${JSON.stringify(FOLDER_COLUMN)}: ` +
+            `regenere la plantilla con tools/build-template-v2.js`);
+    }
+    if (folderCol.formula !== null) {
+        fail(TEMPLATE_ERROR.COLUMN_DRIFT,
+            `${folderCol.letter} ${JSON.stringify(FOLDER_COLUMN)} es una columna de datos y ` +
+            `la plantilla le puso <calculatedColumnFormula>`);
+    }
+    if (folderCol.number !== layout.columns.length) {
+        fail(TEMPLATE_ERROR.COLUMN_DRIFT,
+            `${JSON.stringify(FOLDER_COLUMN)} esta en ${folderCol.letter} y debe ser la ultima ` +
+            `columna de ${layout.tableName} (${columnName(layout.columns.length)})`);
+    }
+    const provenance = [{ name: FOLDER_COLUMN, column: folderCol }];
+
+    // The 18 + 5 + 12 + 1 = 36 arithmetic, asserted rather than assumed.
+    const accounted = raw.length + literals.length + formulas.length + provenance.length;
     if (accounted !== layout.columns.length) {
         fail(TEMPLATE_ERROR.COLUMN_DRIFT,
             `${layout.tableName} tiene ${layout.columns.length} columnas y solo ` +
             `${accounted} tienen rol (18 datos + ${literals.length} literales + ` +
-            `${formulas.length} formulas)`);
+            `${formulas.length} formulas + ${provenance.length} de procedencia)`);
     }
-    return { raw, literals, formulas };
+    return { raw, literals, formulas, provenance };
 }
 
 /* ------------------------------------------------------------------ *
@@ -331,7 +391,7 @@ function buildPlan(layout) {
  * is what AC 9 asks for - plus AD2's `cm="1"` and its `t="array"`
  * marker. Cloning it is how every generated row gets the formatting a
  * hand-built row would have had. Reading it (rather than hard-coding
- * 35 style ids) means restyling the template needs no code change.
+ * 36 style ids) means restyling the template needs no code change.
  * ------------------------------------------------------------------ */
 
 function readSpecimen(cuadro, layout, plan) {
@@ -700,6 +760,20 @@ function writeRows(cuadro, records, plan, specimen, period, lookups, unparseable
                 applyStyle(cell, specimen.cells.get(column.number).styleId);
             }
         }
+
+        // --- AJ: Folder, from provenance - the folder this row was read from ---
+        for (const { column } of plan.provenance) {
+            const cell = row.cell(column.number);
+            applyStyle(cell, specimen.cells.get(column.number).styleId);
+            const folder = folderOf(record);
+            if (folder === null) {
+                cell.clear();          // genuinely empty, never ""
+                ctx.empty++;
+            } else {
+                cell.value(folder);
+                ctx.written++;
+            }
+        }
     }
 
     // Nothing below the last record may survive INSIDE the table. template-v2 ships one
@@ -920,7 +994,8 @@ async function verifyOutput(filePath, expectation) {
     const literalColumns = new Set(expectation.literalColumns);
     const formulaColumns = new Set(expectation.formulaColumns);
     const rawColumns = new Set(expectation.rawColumns);
-    const inTable = new Set([...rawColumns, ...literalColumns, ...formulaColumns]);
+    const provenanceColumns = new Set(expectation.provenanceColumns || []);
+    const inTable = new Set([...rawColumns, ...literalColumns, ...formulaColumns, ...provenanceColumns]);
 
     const rowsSeen = new Set();
     const formulaSeen = new Map();
@@ -942,7 +1017,7 @@ async function verifyOutput(filePath, expectation) {
         if (rowNumber < FIRST_DATA_ROW) continue;
         rowsSeen.add(rowNumber);
         if (!inTable.has(col)) {
-            push(`${col}${rowNumber}: celda fuera de las 35 columnas de la tabla`);
+            push(`${col}${rowNumber}: celda fuera de las ${inTable.size} columnas de la tabla`);
             continue;
         }
 
@@ -961,6 +1036,11 @@ async function verifyOutput(filePath, expectation) {
         // 2. the five literal columns carry no formula (05 Fase 4 tarea 3)
         if (literalColumns.has(col) && hasFormula) {
             push(`${col}${rowNumber}: columna literal con <f>`);
+        }
+
+        // 2b. Folder is data, written per row - a formula here would overwrite it
+        if (provenanceColumns.has(col) && hasFormula) {
+            push(`${col}${rowNumber}: columna de procedencia con <f>`);
         }
 
         // 3. the twelve formula columns carry one
@@ -1157,6 +1237,7 @@ async function writeReport(records, options = {}) {
             rawColumns: plan.raw.map(r => r.column.letter),
             literalColumns: plan.literals.map(l => l.column.letter),
             formulaColumns: plan.formulas.map(f => f.column.letter),
+            provenanceColumns: plan.provenance.map(p => p.column.letter),
             dateColumns: plan.raw
                 .filter(r => DATE_COLUMNS.includes(r.canonical))
                 .map(r => r.column.letter),
@@ -1183,6 +1264,7 @@ async function writeReport(records, options = {}) {
             datos: plan.raw.length,
             literales: plan.literals.map(l => `${l.column.letter} ${l.name}`),
             formulas: plan.formulas.map(f => `${f.column.letter} ${f.name}`),
+            procedencia: plan.provenance.map(p => `${p.column.letter} ${p.name}`),
         }),
         celdas: Object.freeze({
             escritas: ctx.written,

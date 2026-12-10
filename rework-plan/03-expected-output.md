@@ -463,7 +463,7 @@ The consequences are not cosmetic. `COUNTIF(Tabla2[CONTRATISTA PRNCIPAL],"")` = 
 
 Required:
 
-- `Tabla2`'s `ref` is resized to `A1:AI<1+n>`. All four refs in `xl/tables/table1.xml` must move together: `<table … ref>`, `<autoFilter ref>`, `<sortState ref>`, `<sortCondition ref>`.
+- `Tabla2`'s `ref` is resized to `A1:AJ<1+n>` (the table's last column — `AJ` since the `Folder` column was appended; `AI` before it). All four refs in `xl/tables/table1.xml` must move together: `<table … ref>`, `<autoFilter ref>`, `<sortState ref>`, `<sortCondition ref>`.
 - Surplus rows are **deleted**, not blanked.
 - `n` may exceed 8,823. The current hard ceiling — anything past row 8,824 is written to the sheet but falls *outside* the table, gets no formula columns, and is invisible to every pivot and every total — must be impossible by construction.
 - The clearing loop's off-by-one (`row < lastRow`, `:35`, so the final row is never cleared) is moot once rows are deleted, but do not carry it forward.
@@ -591,7 +591,7 @@ Numbered, checkable — **31 of them**. Each maps to a defect with a measured co
 
 ### Output workbook
 
-15. `Tabla2` `ref` equals `A1:AI<1+n>` where `n` is the actual row count. Assert `COUNTIF(Tabla2[CONTRATISTA PRNCIPAL],"") = 0` and `COUNTIF(Tabla2[APELLIDOS Y NOMBRES],"") = 0`. Today: 3,757 (MAYO_2026), 3,277 (FEBRERO_2026).
+15. `Tabla2` `ref` equals `A1:AJ<1+n>` where `n` is the actual row count (the table's last column — `AJ` since the `Folder` column was appended; `AI` before it). Assert `COUNTIF(Tabla2[CONTRATISTA PRNCIPAL],"") = 0` and `COUNTIF(Tabla2[APELLIDOS Y NOMBRES],"") = 0`. Today: 3,757 (MAYO_2026), 3,277 (FEBRERO_2026).
 16. `n > 8823` is handled correctly; the 8,823-row ceiling is gone by construction.
 17. **Zero `#VALUE!`** in `Edad` and `Rango Edades`. The `#VALUE!` bucket visible in the deliverable — `Reporte_Subcontratistas_FEBRERO_2026.xlsx!'Reporte Social - RRHH'!C29` with **36 workers** in it — becomes 0 or a named `"Sin Fecha"` bucket.
 18. `Validar Edad` and `ValidarDNI` carry the formulas recovered from `src/Formato Reporte subcontratas.xlsx`. Verification: the right-hand `Validacion` block lists rows with a missing or <8-character DNI — a **non-empty** list, against 723 missing DNIs in the last run.

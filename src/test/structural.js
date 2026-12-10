@@ -49,18 +49,27 @@ const crypto = require("crypto");
 const JSZip = require("jszip");
 
 const config = require("../config");
-const { CANONICAL } = require("../pipeline/columns");
+const { CANONICAL, FOLDER_COLUMN } = require("../pipeline/columns");
 const { parsePeriod, MESES, FILENAME_PREFIX } = require("../pipeline/period");
 
 /* ------------------------------------------------------------------ *
  * Constants measured from the template
  * ------------------------------------------------------------------ */
 
-/** The Excel Table the whole dependency chain hangs off: 18 raw + 17 computed = 35 columns. */
+/** The Excel Table the whole dependency chain hangs off:
+ *  18 raw + 17 computed + 1 provenance (Folder) = 36 columns. */
 const TABLE_NAME = "Tabla2";
-const TABLE_COLUMNS = 35;
+const TABLE_COLUMNS = 36;
 const RAW_COLUMNS = 18;
-const LAST_COLUMN_LETTER = "AI";
+const LAST_COLUMN_LETTER = "AJ";
+
+/**
+ * The provenance column: the subcontratista folder each row came from. It must be the
+ * LAST column: appended after every existing column, it moves none of them and none of
+ * the field positions saved in the pivot cache. id 36 is max(template ids)+1; see
+ * tools/build-template-v2.js FOLDER.
+ */
+const FOLDER = Object.freeze({ letter: "AJ", index0: 35, id: 36, name: FOLDER_COLUMN });
 
 /** The parts whose bytes the writer must never disturb (05 §5: "all 29 pivot parts are
  *  SHA-1 IDENTICAL"). 13 pivotTables + 13 rels + 2 pivotCache + 1 pivotCache rels. */
@@ -149,6 +158,7 @@ const CHECKS = Object.freeze([
     Object.freeze({ id: "h", title: "las 5 columnas Opcion D sin formula", phase: "Fase 4 tarea 3" }),
     Object.freeze({ id: "i", title: "las 12 restantes conservan su formula", phase: "Fase 4 tarea 3" }),
     Object.freeze({ id: "j", title: "nombres Periodo* == periodo del archivo", phase: "Fase 3 tarea 4" }),
+    Object.freeze({ id: "k", title: "columna Folder: ultima y sin formula", phase: "procedencia" }),
 ]);
 
 const CHECK_IDS = Object.freeze(CHECKS.map((c) => c.id));
@@ -973,6 +983,41 @@ async function checkOptionDLiterals(ctx) {
 }
 
 /**
+ * (k) Folder is present, LAST, id 36, and formula-free in BOTH places.
+ *
+ * Last, because appended after every existing column it moves none of them and none of
+ * the field positions saved in the pivot cache - the placement the template was built and
+ * verified with, so a template that drifts from it is a regression worth stopping.
+ * Formula-free, because it is data - a calculatedColumnFormula here would make Excel
+ * overwrite every folder name the next time the table is edited.
+ */
+async function checkFolderColumn(ctx) {
+    if (!ctx.tablePart) return row("k", STATUS.FAIL, ctx.locateProblems || "no se encontro la tabla");
+    const cols = await readTableColumns(ctx);
+    const problems = [];
+    const found = cols.get(FOLDER.name);
+    if (!found) {
+        problems.push(`falta la columna ${FOLDER.name} en la tabla`);
+    } else {
+        if (found.ordinal !== FOLDER.index0) {
+            problems.push(`${FOLDER.name} esta en ${colLetter(found.ordinal)}, se esperaba ${FOLDER.letter}`);
+        }
+        if (found.ordinal !== cols.size - 1) {
+            problems.push(`${FOLDER.name} no es la ultima columna (hay ${cols.size})`);
+        }
+        if (found.id !== FOLDER.id) problems.push(`${FOLDER.name} tiene id=${found.id}, se esperaba ${FOLDER.id}`);
+        if (found.formulaCount > 0) {
+            problems.push(`${FOLDER.name} tiene <calculatedColumnFormula> (Excel sobrescribiria las carpetas)`);
+        }
+        const sheetFormulas = ctx.sheetStats.formulasByColumn.get(FOLDER.index0) || 0;
+        if (sheetFormulas > 0) problems.push(`${FOLDER.name} tiene <f> en ${sheetFormulas} celdas de la hoja`);
+    }
+    const detail = `${FOLDER.letter} ${FOLDER.name}` +
+        (problems.length ? `; ${problems.join("; ")}` : "; ultima columna, sin formula");
+    return row("k", problems.length ? STATUS.FAIL : STATUS.PASS, detail);
+}
+
+/**
  * (i) the other twelve DO still carry their formulas - the guard against (h)
  * over-deleting. The authority is table1.xml, which must hold exactly one
  * `<calculatedColumnFormula>` per column. The sheet is checked for a MIXED state -
@@ -1330,6 +1375,7 @@ async function assertStructure(xlsxPath, options = {}) {
         h: () => checkOptionDLiterals(ctx),
         i: () => checkFormulasSurvive(ctx),
         j: () => checkPeriod(ctx),
+        k: () => checkFolderColumn(ctx),
     };
 
     const results = [];
@@ -1387,6 +1433,9 @@ module.exports = {
     StructuralError,
     STRUCTURAL_ERROR,
     OPTION_D_COLUMNS,
+    FOLDER,
+    TABLE_COLUMNS,
+    LAST_COLUMN_LETTER,
     FORMULA_COLUMNS,
     PERIOD_NAMES,
     TABLE_NAME,

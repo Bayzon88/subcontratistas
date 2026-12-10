@@ -197,9 +197,9 @@ test("5 records produce exactly 5 data rows, and Tabla2 says so", async () => {
 
     // All four refs of table1.xml move together (05 Fase 3 tarea 3).
     const table = await part(r.path, TABLE_PART);
-    assert.match(table, /<table [^>]*ref="A1:AI6"/);
-    assert.match(table, /<autoFilter ref="A1:AI6"/);
-    assert.match(table, /<sortState ref="A2:AI6"/);
+    assert.match(table, /<table [^>]*ref="A1:AJ6"/);
+    assert.match(table, /<autoFilter ref="A1:AJ6"/);
+    assert.match(table, /<sortState ref="A2:AJ6"/);
     assert.match(table, /<sortCondition ref="C1:C6"/);
 });
 
@@ -322,14 +322,17 @@ test("buildPlan refuses a template where a literal column got its formula back",
         e instanceof TemplateError && e.code === TEMPLATE_ERROR.COLUMN_DRIFT);
 });
 
-test("the layout read from the template is 18 + 5 + 12 = 35", async () => {
+test("the layout read from the template is 18 + 5 + 12 + 1 = 36", async () => {
     const layout = readLayout(await part(TEMPLATE, TABLE_PART));
     const plan = buildPlan(layout);
     assert.equal(layout.tableName, "Tabla2");
-    assert.equal(layout.columns.length, 35);
+    assert.equal(layout.columns.length, 36);
     assert.equal(plan.raw.length, 18);
     assert.equal(plan.literals.length, 5);
     assert.equal(plan.formulas.length, 12);
+    // Folder: the provenance column, last, formula-free.
+    assert.deepEqual(plan.provenance.map(p => [p.column.letter, p.name]), [["AJ", "Folder"]]);
+    assert.equal(plan.provenance[0].column.formula, null);
     assert.deepEqual(plan.literals.map(l => l.column.letter), ["V", "W", "AG", "AH", "AI"]);
     assert.deepEqual(plan.literals.map(l => l.name), COMPUTED_COLUMN_NAMES);
     assert.deepEqual(plan.formulas.map(f => f.column.letter),
@@ -625,7 +628,7 @@ test("9,000 records produce a 9,000-row table, not a truncation at 8,823", async
     assert.equal(r.ultimaFila, 9001);
 
     const table = await part(r.path, TABLE_PART);
-    assert.match(table, /<table [^>]*ref="A1:AI9001"/);
+    assert.match(table, /<table [^>]*ref="A1:AJ9001"/);
     assert.match(table, /<sortCondition ref="C1:C9001"/);
 
     const xml = await part(r.path, CUADRO_PART);
@@ -715,9 +718,9 @@ test("no Errores array means no extra sheet", async () => {
 
 test("<dimension> is restored on Cuadro (03 §7.4)", async () => {
     const r = await build(records(7));
-    assert.equal(r.dimension, "A1:AI8");
+    assert.equal(r.dimension, "A1:AJ8");
     const xml = await part(r.path, CUADRO_PART);
-    assert.match(xml, /<dimension ref="A1:AI8"\/>/);
+    assert.match(xml, /<dimension ref="A1:AJ8"\/>/);
 });
 
 /* ------------------------------------------------------------------ *
@@ -764,11 +767,12 @@ test("verifyOutput actually catches a ghost row, and a table ref that lies", asy
     const expectation = {
         sheetPart: CUADRO_PART,
         rowCount: 4,
-        lastColumnLetter: "AI",
+        lastColumnLetter: "AJ",
         writeFormulas: true,
         rawColumns: CANONICAL.map((_, i) => String.fromCharCode(65 + i)),
         literalColumns: ["V", "W", "AG", "AH", "AI"],
         formulaColumns: ["S", "T", "U", "X", "Y", "Z", "AA", "AB", "AC", "AD", "AE", "AF"],
+        provenanceColumns: ["AJ"],
         dateColumns: ["F", "M", "O"],
     };
     // The good file passes.
@@ -799,14 +803,143 @@ test("verifyOutput actually catches a ghost row, and a table ref that lies", asy
         e instanceof TemplateError && /table ref/.test(e.message));
 });
 
-test("the run report reconciles: escritas + vacias == filas * 23", async () => {
+test("the run report reconciles: escritas + vacias == filas * 24", async () => {
     const recs = records(6);
     recs[0]["HPT"] = null;
     recs[1]["FECHA CESE/BAJA"] = null;
     const r = await build(recs);
-    // 18 raw + 5 literals; the twelve formula columns are counted separately.
-    assert.equal(r.celdas.escritas + r.celdas.vacias, 6 * 23);
+    // 18 raw + 5 literals + Folder; the twelve formula columns are counted separately.
+    assert.equal(r.celdas.escritas + r.celdas.vacias, 6 * 24);
     assert.equal(r.celdas.literales, 6 * 5);
     assert.equal(r.celdas.formulas, 6 * 12);
     assert.equal(r.filasEliminadas, 0);
+});
+
+/* ------------------------------------------------------------------ *
+ * 11. Folder - the provenance column at the far end of Cuadro
+ * ------------------------------------------------------------------ *
+ * The value is the subcontratista folder the row was read from, so ZION/lista.xlsx says
+ * "ZION". The tests below target the ways it could go wrong and still look fine: a folder
+ * on a NEIGHBOUR's row, an empty string inside the table, a stray formula.
+ */
+
+/** Record i, read from folder `folder`. */
+function fromFolder(i, folder) {
+    const r = record(i);
+    r.provenance = { ...r.provenance, subcontratista: folder };
+    return r;
+}
+
+/** Cuadro's cells, plus a resolver for one cell's literal value. */
+async function cuadroOf(file) {
+    const zip = await openZip(file);
+    const cells = scanCells(await zip.file(CUADRO_PART).async("string"));
+    const sst = sharedStrings(await zip.file("xl/sharedStrings.xml").async("string"));
+    return { cells, value: (ref) => cellValue(cells.get(ref), sst) };
+}
+
+test("Folder sits in AJ, headed \"Folder\", and holds each row's own folder", async () => {
+    // Deliberately NOT in folder order: a writer that fills AJ from a separate list, or
+    // sorts, would put a folder on the wrong worker and every value would still look plausible.
+    const folders = ["ZION", "CONSTRUCTORA ANDINA SAC", "ACME", "ZION", "Montajes del Sur"];
+    const r = await build(folders.map((f, i) => fromFolder(i, f)));
+    const c = await cuadroOf(r.path);
+
+    assert.equal(c.value("AJ1"), "Folder");
+    folders.forEach((f, i) => {
+        const row = i + 2;
+        assert.equal(c.value(`AJ${row}`), f, `AJ${row}`);
+        // Same row as the worker it describes - E is APELLIDOS Y NOMBRES.
+        assert.equal(c.value(`E${row}`), `PEREZ GOMEZ JUAN ${i}`, `E${row} is the row's worker`);
+    });
+});
+
+test("Folder is data: no formula, styled like EMPRESA, never an empty string", async () => {
+    const r = await build([fromFolder(0, "ZION"), fromFolder(1, "ACME")]);
+    const c = await cuadroOf(r.path);
+    for (const row of [2, 3]) {
+        const cell = c.cells.get(`AJ${row}`);
+        assert.equal(cell.hasFormula, false, `AJ${row} carries no <f>`);
+        assert.equal(cell.style, c.cells.get(`B${row}`).style, `AJ${row} is styled like B${row}`);
+    }
+});
+
+test("Folder trims stray whitespace from the folder name", async () => {
+    const r = await build([fromFolder(0, "  ZION  "), fromFolder(1, "ACME\t")]);
+    const c = await cuadroOf(r.path);
+    assert.equal(c.value("AJ2"), "ZION");
+    assert.equal(c.value("AJ3"), "ACME");
+});
+
+test("no provenance leaves Folder genuinely empty - not \"\", not \"undefined\"", async () => {
+    // A record that reached the writer without provenance must not become a "" cell inside
+    // Tabla2 (BUG-10, structural check e) or the literal "undefined" (check f).
+    const missing = record(0); delete missing.provenance;
+    const blank = fromFolder(1, "   ");
+    const named = fromFolder(2, "undefined");
+    const r = await build([missing, blank, named, fromFolder(3, "ZION")]);
+    const c = await cuadroOf(r.path);
+    for (const row of [2, 3, 4]) {
+        assert.equal(c.value(`AJ${row}`), null, `AJ${row} is genuinely empty`);
+    }
+    assert.equal(c.value("AJ5"), "ZION");
+    // The writer's own verification passed, so no "" and no "undefined" anywhere in Cuadro.
+    assert.ok(r.verificacion === undefined || r.verificacion === null || !r.verificacion.problemas
+        || r.verificacion.problemas.length === 0);
+});
+
+test("buildPlan refuses a template where Folder is not the last column", async () => {
+    // Anywhere but last shifts pivot source fields, so this must be a load-time error.
+    const xml = await part(TEMPLATE, TABLE_PART);
+    const folder = /<tableColumn id="36"[^>]*\/>/.exec(xml)[0];
+    const moved = xml.replace(folder, "").replace(/(<tableColumn id="1"[^>]*\/>)/, `$1${folder}`);
+    assert.throws(() => buildPlan(readLayout(moved)),
+        e => e instanceof TemplateError && e.code === TEMPLATE_ERROR.COLUMN_DRIFT);
+});
+
+test("buildPlan refuses a template without a Folder column", async () => {
+    const xml = await part(TEMPLATE, TABLE_PART);
+    const without = xml.replace(/<tableColumn id="36"[^>]*\/>/, "");
+    assert.throws(() => buildPlan(readLayout(without)),
+        e => e instanceof TemplateError && e.code === TEMPLATE_ERROR.COLUMN_DRIFT && /Folder/.test(e.message));
+});
+
+test("Folder sanitizes the filesystem name: NFC, no XML-illegal controls, collapsed spaces", async () => {
+    // The name comes straight from the zip. A single U+0007 written raw makes
+    // sharedStrings.xml unreadable - Excel's repair prompt on a compliance deliverable.
+    const r = await build([
+        fromFolder(0, "BAD\u0007BELL"),
+        fromFolder(1, "CONSTRUCCIO\u0301N SAC"),      // decomposed (NFD), as macOS zips it
+        fromFolder(2, "ACME  \t SAC"),
+        fromFolder(3, "\u0001\u001F"),                // nothing left once cleaned
+    ]);
+    const c = await cuadroOf(r.path);
+    assert.equal(c.value("AJ2"), "BAD BELL");
+    assert.equal(c.value("AJ3"), "CONSTRUCCI\u00D3N SAC");     // composed (NFC)
+    assert.equal(c.value("AJ3"), "CONSTRUCCIÓN SAC".normalize("NFC"));
+    assert.equal(c.value("AJ4"), "ACME SAC");
+    assert.equal(c.value("AJ5"), null, "a name that is only control characters leaves AJ empty");
+
+    // And the part itself is free of every XML-illegal character.
+    const sst = await part(r.path, "xl/sharedStrings.xml");
+    assert.ok(!/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(sst), "sharedStrings.xml carries a C0 control");
+});
+
+test("Folder keeps its column width in the generated report, not only in the template", async () => {
+    // xlsx-populate rewrites the sheet; the width must survive it, or real folder names
+    // (up to 28 characters in the AGOSTO_2026 run) open clipped at the default 11.43.
+    const r = await build([fromFolder(0, "TERRAZOS Y SISTEMAS DE SUELO")]);
+    const xml = await part(r.path, CUADRO_PART);
+    const col = /<col\b[^>]*\bmin="36"[^>]*\/>/.exec(xml);
+    assert.ok(col, "no <col> for column 36 (AJ) in the report");
+    assert.match(col[0], /\bmax="36"/);
+    assert.ok(Number(/\bwidth="([\d.]+)"/.exec(col[0])[1]) >= 28, `AJ is too narrow: ${col[0]}`);
+});
+
+test("the report summary names Folder as the fourth column role", async () => {
+    const r = await build(records(2));
+    assert.equal(r.columnas.total, 36);
+    assert.deepEqual(r.columnas.procedencia, ["AJ Folder"]);
+    assert.equal(r.columnas.datos + r.columnas.literales.length + r.columnas.formulas.length
+        + r.columnas.procedencia.length, r.columnas.total);
 });

@@ -64,6 +64,25 @@ const CODED_COLUMNS = [
 ];
 
 /**
+ * The provenance column at the far end of the report's `Cuadro` (AJ, after the 17
+ * computed columns): the subcontratista folder each row came from, so a row read from
+ * `ZION/lista.xlsx` says "ZION".
+ *
+ * Not one of the 18 CANONICAL columns - nothing reads it from a subcontratista's workbook.
+ * output/template.js writes it from `provenance.subcontratista`, which pipeline/zip.js
+ * takes from the folder name. The English name is deliberate: the owner asked for
+ * exactly "Folder".
+ *
+ * It sits LAST, appended after every existing column, so it moves none of them and none
+ * of the field positions saved in the pivot cache - the safest placement for a workbook
+ * whose 13 pivots are the deliverable. (On refresh Excel matches cache fields to source
+ * columns by header NAME, so Folder arrives as one new field on no pivot axis. The cache's
+ * calculated field "Trabajadores" refers to 'Trabajadores Unicos' by name and is used by
+ * no pivot, so it is unaffected either way.)
+ */
+const FOLDER_COLUMN = "Folder";
+
+/**
  * Normalize a header cell for matching: NFD-decompose, strip combining accents,
  * collapse whitespace runs, trim, upper-case.
  *
@@ -192,6 +211,7 @@ module.exports = {
     TEXT_COLUMNS,
     UPPERCASE_COLUMNS,
     CODED_COLUMNS,
+    FOLDER_COLUMN,
     ALIAS_SOURCE,
     ALIASES,
     INDEX_BY_CANONICAL,

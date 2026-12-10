@@ -29,6 +29,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const XLSX = require("xlsx");
+const AdmZip = require("adm-zip");
 
 const config = require("../config");
 const { CANONICAL } = require("../pipeline/columns");
@@ -148,6 +149,22 @@ const EXPECTED = Object.freeze({ leidas: 15, rechazadas: 1, colapsadas: 2, escri
  * Helpers
  * ------------------------------------------------------------------ */
 
+/**
+ * Read the generated report's Cuadro back from disk: AJ1, and each data row's worker (E)
+ * and Folder (AJ). Reading the FILE is the point - it proves the value reached the
+ * workbook, not merely the in-memory record.
+ */
+function reportFolders(reportPath) {
+    const wb = XLSX.readFile(reportPath, { sheets: ["Cuadro"], cellFormula: false, cellStyles: false });
+    const ws = wb.Sheets.Cuadro;
+    const val = (ref) => (ws[ref] ? ws[ref].v : null);
+    const rows = [];
+    for (let row = 2; val(`E${row}`) !== null; row++) {
+        rows.push({ row, name: val(`E${row}`), folder: val(`AJ${row}`) });
+    }
+    return { header: val("AJ1"), rows };
+}
+
 /** Runs the pipeline while recording every progress event. */
 async function run(o) {
     const progress = [];
@@ -260,6 +277,40 @@ test("a zip input is extracted, walked and consolidated on the same path", async
     assert.equal(fs.existsSync(runDirFrom(r.progress)), false, "la extraccion no sobrevive a la corrida");
 });
 
+test("Folder is the subcontratista folder, not the zip's wrapper folder", async () => {
+    // The operator's real uploads carry one wrapper folder at the top
+    // (Febrero-2026/ZION/lista.xlsx). zip.js descends it, so the row says "ZION" -
+    // the owner's own example - and never "Febrero-2026".
+    const outDir = scratch("out-wrapper");
+    const zipPath = path.join(scratch("wrapper-zip"), "subida.zip");
+    const zip = new AdmZip();
+    const book = (rows) => {
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(
+            [CANONICAL.slice(), ...rows.map(w => CANONICAL.map(c => w[c] ?? null))]), "Cuadro");
+        return XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+    };
+    zip.addFile("Febrero-2026/ZION/lista.xlsx", book([worker(1), worker(2)]));
+    zip.addFile("Febrero-2026/ACME SAC/personal.xls", (() => {
+        // A legacy .xls too: the container must make no difference to Folder.
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(
+            [CANONICAL.slice(), CANONICAL.map(c => worker(3)[c] ?? null)]), "Cuadro");
+        return XLSX.write(wb, { type: "buffer", bookType: "biff8" });
+    })());
+    zip.writeZip(zipPath);
+
+    const r = await run({ inputPath: zipPath, period: PERIOD, outDir, identityKey: "name" });
+    const rep = reportFolders(r.outputs.reporte);
+    const byName = Object.fromEntries(rep.rows.map(x => [x.name, x.folder]));
+    assert.deepEqual(byName, {
+        "PEREZ GOMEZ JUAN 1": "ZION",
+        "PEREZ GOMEZ JUAN 2": "ZION",
+        "PEREZ GOMEZ JUAN 3": "ACME SAC",
+    });
+    assert.ok(!rep.rows.some(x => x.folder === "Febrero-2026"), "the wrapper is never a Folder");
+});
+
 /* ------------------------------------------------------------------ *
  * 2. The synthetic multi-subcontratista folder - the arithmetic
  * ------------------------------------------------------------------ */
@@ -297,6 +348,25 @@ test("the synthetic folder: conservation, dedupe and the cross-subcontratista re
         assert.ok(record.provenance.subcontratista);
         assert.equal(record.provenance.hoja, "Cuadro");
     }
+
+    // ...and reaches the REPORT as Folder (AJ), on the row it belongs to. template.test.js
+    // hands the writer records that already carry provenance; only this test proves the
+    // value survives the real path - schema.js strips and re-attaches provenance, dedupe
+    // keeps one copy of the worker under two folders - and lands in the workbook.
+    const rep = reportFolders(r.outputs.reporte);
+    assert.equal(rep.header, "Folder");
+    assert.equal(rep.rows.length, r.records.length, "one report row per written record");
+    r.records.forEach((rec, i) => {
+        assert.equal(rep.rows[i].name, rec["APELLIDOS Y NOMBRES"], `fila ${i + 2}: el trabajador`);
+        assert.equal(rep.rows[i].folder, rec.provenance.subcontratista, `fila ${i + 2}: su carpeta`);
+    });
+    const folders = new Set(rep.rows.map(x => x.folder));
+    assert.deepEqual([...folders].sort(), ["CONSTRUCTORA ALFA SAC", "MONTAJES GAMMA SA", "SERVICIOS BETA EIRL"]);
+    assert.ok(!folders.has(SIN_CUADRO), "una carpeta que no se pudo leer no aporta filas");
+    // PEREZ GOMEZ JUAN 3 is in ALFA and BETA; dedupe keeps one, and its Folder is that copy's.
+    const juan3 = rep.rows.filter(x => x.name === "PEREZ GOMEZ JUAN 3");
+    assert.equal(juan3.length, 1);
+    assert.ok(["CONSTRUCTORA ALFA SAC", "SERVICIOS BETA EIRL"].includes(juan3[0].folder));
 
     // Progress: one LECTURA event per workbook walked, in order, with a total.
     const lecturas = r.progress.filter(p => p.phase === PHASE.LECTURA);

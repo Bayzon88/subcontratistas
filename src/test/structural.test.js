@@ -24,7 +24,7 @@ const JSZip = require("jszip");
 const {
     assertStructure, failures, summarize, formatResults,
     CHECKS, CHECK_IDS, STATUS, StructuralError, STRUCTURAL_ERROR,
-    OPTION_D_COLUMNS, FORMULA_COLUMNS, PERIOD_NAMES, TABLE_NAME,
+    OPTION_D_COLUMNS, FORMULA_COLUMNS, PERIOD_NAMES, TABLE_NAME, LAST_COLUMN_LETTER,
     colLetter, colIndex, periodFromFilename,
 } = require("./structural");
 
@@ -86,14 +86,21 @@ function addSharedStrings(xml, texts) {
     return { xml: out, indexes: texts.map((_, i) => existing + i) };
 }
 
-/** Move all four Tabla2 refs to `lastRow` together, the way ooxml.js does. */
+/**
+ * Move all four Tabla2 refs to `lastRow` together, the way ooxml.js does: keep BOTH column
+ * letters, change only the row. Deriving the columns (rather than naming AI) means a table
+ * that gains a column - Folder took it from AI to AJ - cannot leave this helper silently
+ * editing nothing.
+ */
 function resizeTable(xml, lastRow) {
     let out = xml;
-    out = out.replace(/(<table\b[^>]*?)\sref="A1:AI\d+"/, `$1 ref="A1:AI${lastRow}"`);
-    out = out.replace(/(<autoFilter\b[^>]*?)\sref="A1:AI\d+"/, `$1 ref="A1:AI${lastRow}"`);
-    out = out.replace(/(<sortState\b[^>]*?)\sref="A2:AI\d+"/, `$1 ref="A2:AI${lastRow}"`);
-    out = out.replace(/(<sortCondition\b[^>]*?)\sref="C1:C\d+"/, `$1 ref="C1:C${lastRow}"`);
-    assert.ok(out.includes(`ref="A1:AI${lastRow}"`), "resizeTable no aplico");
+    const retarget = (el) => (w, head, c1, r1, c2) => `${head} ref="${c1}${r1}:${c2}${lastRow}"`;
+    out = out.replace(/(<table\b[^>]*?)\sref="([A-Z]+)(\d+):([A-Z]+)\d+"/, retarget("table"));
+    out = out.replace(/(<autoFilter\b[^>]*?)\sref="([A-Z]+)(\d+):([A-Z]+)\d+"/, retarget("autoFilter"));
+    out = out.replace(/(<sortState\b[^>]*?)\sref="([A-Z]+)(\d+):([A-Z]+)\d+"/, retarget("sortState"));
+    out = out.replace(/(<sortCondition\b[^>]*?)\sref="([A-Z]+)(\d+):([A-Z]+)\d+"/, retarget("sortCondition"));
+    assert.ok(new RegExp(`<table\\b[^>]*\\sref="A1:${LAST_COLUMN_LETTER}${lastRow}"`).test(out),
+        "resizeTable no aplico");
     return out;
 }
 
@@ -223,7 +230,7 @@ after(async () => {
 
 describe("la tabla de verificaciones", () => {
     test("cubre exactamente a..j, sin ids repetidos, con fase asignada", () => {
-        assert.deepEqual(CHECK_IDS, ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+        assert.deepEqual(CHECK_IDS, ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"]);
         assert.equal(new Set(CHECK_IDS).size, CHECK_IDS.length);
         for (const c of CHECKS) {
             assert.ok(c.title && c.title.length > 0, `${c.id} sin titulo`);
@@ -274,7 +281,7 @@ describe("el reporte correcto", () => {
     test("pasa las diez verificaciones", async () => {
         const file = await makeFixture("bueno", null);
         const results = await run(file);
-        assert.deepEqual(summarize(results), { pass: 10, fail: 0, pending: 0 }, formatResults(results));
+        assert.deepEqual(summarize(results), { pass: 11, fail: 0, pending: 0 }, formatResults(results));
         for (const r of results) assert.equal(r.status, STATUS.PASS);
     });
 
@@ -344,7 +351,8 @@ describe("(a) Tabla2 ref == filas reales", () => {
     test("cae si el ref de <table> se adelanta a la hoja", async () => {
         const file = await makeFixture("a-ref-adelantado", async (zip) => {
             await edit(zip, PART_TABLE, (xml) =>
-                xml.replace(/(<table\b[^>]*?)\sref="A1:AI2"/, '$1 ref="A1:AI3"'));
+                xml.replace(new RegExp(`(<table\\b[^>]*?)\\sref="A1:${LAST_COLUMN_LETTER}2"`),
+                    `$1 ref="A1:${LAST_COLUMN_LETTER}3"`));
         });
         const results = await run(file);
         assertFailsExactly(results, ["a"]);
@@ -809,6 +817,45 @@ describe("(j) nombres Periodo* == periodo del archivo", () => {
  * pending: the burn-down list
  * ------------------------------------------------------------------ */
 
+describe("(k) columna Folder: ultima y sin formula", () => {
+    // Each corruption must trip (k) and nothing else - the proof that (k) checks what it
+    // says, rather than passing because nothing could ever make it fail.
+
+    test("cae si Folder gana un <calculatedColumnFormula>", async () => {
+        // Excel would then overwrite every folder name on the next table edit.
+        const file = await makeFixture("k-ccf", async (zip) => {
+            await edit(zip, PART_TABLE, (xml) => {
+                const re = /(<tableColumn id="36"[^>]*?)\/>/;
+                assert.ok(re.test(xml), "no se encontro tableColumn id=36 autocerrada");
+                return xml.replace(re, '$1><calculatedColumnFormula>"X"</calculatedColumnFormula></tableColumn>');
+            });
+        });
+        const results = await run(file);
+        assertFailsExactly(results, ["k"]);
+        assert.match(statusOf(results, "k").detail, /Folder tiene <calculatedColumnFormula>/);
+    });
+
+    test("cae si una celda de Folder lleva <f>", async () => {
+        const file = await makeFixture("k-f-por-celda", async (zip) => {
+            await edit(zip, SHEET_CUADRO, (xml) =>
+                setCell(xml, "AJ2", '<c r="AJ2" s="2" t="str"><f>"ZION"</f><v>ZION</v></c>'));
+        });
+        const results = await run(file);
+        assertFailsExactly(results, ["k"]);
+        assert.match(statusOf(results, "k").detail, /Folder tiene <f> en 1 celdas/);
+    });
+
+    test("cae si Folder cambia de id", async () => {
+        const file = await makeFixture("k-id-cambiado", async (zip) => {
+            await edit(zip, PART_TABLE, (xml) =>
+                xml.replace(/(<tableColumn )id="36"( [^>]*name="Folder")/, '$1id="99"$2'));
+        });
+        const results = await run(file);
+        assertFailsExactly(results, ["k"]);
+        assert.match(statusOf(results, "k").detail, /Folder tiene id=99, se esperaba 36/);
+    });
+});
+
 describe("pendientes", () => {
     test("una falla reclamada por una fase posterior se reporta pending, no fail", async () => {
         const results = await assertStructure(TEMPLATE,
@@ -816,7 +863,7 @@ describe("pendientes", () => {
         assert.equal(statusOf(results, "d").status, STATUS.PENDING);
         assert.match(statusOf(results, "d").detail, /reclamado por Fase 3 tarea 4/);
         assert.deepEqual(failures(results), []);
-        assert.deepEqual(summarize(results), { pass: 9, fail: 0, pending: 1 });
+        assert.deepEqual(summarize(results), { pass: 10, fail: 0, pending: 1 });
     });
 
     test("una verificacion pendiente que ya pasa se reporta pass", async () => {
@@ -874,7 +921,7 @@ describe("errores de invocacion", () => {
                 xml.replace('<sheet name="Cuadro"', '<sheet name="Otra Cosa"'));
         });
         const results = await run(file);
-        assert.equal(results.length, 10);
+        assert.equal(results.length, CHECK_IDS.length);
         assert.equal(statusOf(results, "a").status, STATUS.FAIL);
         assert.match(statusOf(results, "a").detail, /no existe en xl\/workbook\.xml/);
         assert.equal(statusOf(results, "b").status, STATUS.PASS);   // the pivots are untouched
@@ -892,6 +939,6 @@ describe("presentacion", () => {
             assert.ok(lines.some((l) => l.startsWith(`  ${c.id}  `) && l.includes(c.title)),
                 `falta la fila ${c.id}`);
         }
-        assert.match(lines[lines.length - 1], /10 ok, 0 fallan, 0 pendientes de 10/);
+        assert.match(lines[lines.length - 1], /11 ok, 0 fallan, 0 pendientes de 11/);
     });
 });

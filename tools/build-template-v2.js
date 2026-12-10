@@ -32,11 +32,15 @@
  *  4. Trim the Hoja1 lookup keys that can never match through Excel's TRIM(), and the
  *     "SAN LUIS " value that propagates into every pivot as a non-canonical label
  *     (BUG-29). pipeline/lookups.js measures this; its count must fall to zero here.
- *  5. Shrink Tabla2 to A1:AI2 - all four refs move together - and truncate the sheet
+ *  5. Shrink Tabla2 to A1:AJ2 - all four refs move together - and truncate the sheet
  *     to match, so the shipped template carries no ghost rows and no structured
  *     reference lives outside the table. output/ooxml.js grows it per run.
  *  6. Add the period defined names PeriodoInicio / PeriodoFin / PeriodoEtiqueta on the
  *     already-hidden Hoja1 (03 §6.1). output/template.js fills them per run.
+ *
+ *  7. Append Folder as Tabla2's 36th column (AJ): the subcontratista folder each row came
+ *     from, written per run by output/template.js. Header AJ1, an empty specimen AJ2
+ *     styled like B, and a column width so real folder names are not clipped.
  *
  * Plus one consequence of item 5: xl/calcChain.xml is dropped (it indexes cells in the
  * 8,822 deleted rows, and a calcChain pointing at absent cells is a repair prompt
@@ -54,6 +58,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const JSZip = require("jszip");
+const { FOLDER_COLUMN } = require("../src/pipeline/columns");
 
 const SRC = path.join(__dirname, "..", "src");
 const DEFAULT_IN = path.join(SRC, "template.xlsx");
@@ -102,8 +107,27 @@ const RAW_COLUMNS = Object.freeze([
     "J", "K", "L", "M", "N", "O", "P", "Q", "R",
 ]);
 
-/** Leftover manual date-repair helpers on Cuadro (03 §5.2). They go, with AJ1's "a". */
+/** Leftover manual date-repair helpers on Cuadro (03 §5.2). They go, with AJ1's "a".
+ *  AJ is then re-used, deliberately, by FOLDER below - the "a" was junk with no
+ *  tableColumn, and AJ is the first column past the table. */
 const HELPER_COLUMNS = Object.freeze(["AJ", "AK", "AL", "AM", "AN", "AO", "AP"]);
+
+/**
+ * The provenance column, appended after AI as Tabla2's 36th column (pipeline/columns.js
+ * FOLDER_COLUMN). A plain data column: no calculatedColumnFormula, written per row by
+ * output/template.js from provenance.subcontratista.
+ *
+ * INSIDE the table rather than beside it, because Tabla2 carries a sortState: a column
+ * outside the table does not move when the table is sorted, and every row's folder would
+ * silently detach from its worker. id is max(existing)+1; transformTable asserts the
+ * template's ids still run 1..35 with no gaps before claiming 36.
+ *
+ * width: the sheet default (11.43) clips real names - 31 of the 87 folders in the
+ * AGOSTO_2026 run were longer than 11 characters, up to 28 ("TERRAZOS Y SISTEMAS DE
+ * SUELO") - and the cells are centred (style 2) beside a never-empty AI, so the text
+ * cannot spill over. 32 holds the longest observed name with room to spare.
+ */
+const FOLDER = Object.freeze({ col: "AJ", number: 36, id: 36, name: FOLDER_COLUMN, width: 32 });
 
 /**
  * The recovered bodies of the two broken validation columns, unescaped.
@@ -267,12 +291,32 @@ function transformTable(xml) {
         out = replaceExactly(out, el, selfClosed, 1, `table1.xml drop formula id=${c.id} (${c.name})`);
     }
 
-    // 1c. Resize. The four refs move together or Excel rebuilds the table on open.
+    // 1c. Resize, and widen to FOLDER.col. The four refs move together or Excel rebuilds
+    //     the table on open. sortCondition is the single column C and does not widen.
     const n = TABLE_LAST_ROW;
-    out = replaceExactly(out, ' ref="A1:AI8824" totalsRowShown="0"', ` ref="A1:AI${n}" totalsRowShown="0"`, 1, "table1.xml table ref");
-    out = replaceExactly(out, '<autoFilter ref="A1:AI8824"', `<autoFilter ref="A1:AI${n}"`, 1, "table1.xml autoFilter ref");
-    out = replaceExactly(out, '<sortState ref="A2:AI8824"', `<sortState ref="A2:AI${n}"`, 1, "table1.xml sortState ref");
+    const last = FOLDER.col;
+    out = replaceExactly(out, ' ref="A1:AI8824" totalsRowShown="0"', ` ref="A1:${last}${n}" totalsRowShown="0"`, 1, "table1.xml table ref");
+    out = replaceExactly(out, '<autoFilter ref="A1:AI8824"', `<autoFilter ref="A1:${last}${n}"`, 1, "table1.xml autoFilter ref");
+    out = replaceExactly(out, '<sortState ref="A2:AI8824"', `<sortState ref="A2:${last}${n}"`, 1, "table1.xml sortState ref");
     out = replaceExactly(out, '<sortCondition ref="C1:C8824"/>', `<sortCondition ref="C1:C${n}"/>`, 1, "table1.xml sortCondition ref");
+
+    // 1d. Append Folder. APPENDED, never inserted: it moves no existing column and no field
+    //     position saved in the pivot cache, whose 13 pivots use fields within 0..34. The xr3:uid follows
+    //     the template's own scheme (id 28 -> ...00001C000000), so it is deterministic and
+    //     cannot collide with a sibling.
+    const ids = [...out.matchAll(/<tableColumn\b[^>]*\bid="(\d+)"/g)].map(m => Number(m[1]));
+    const expected = Array.from({ length: 35 }, (_, i) => i + 1).join(",");
+    if ([...ids].sort((a, b) => a - b).join(",") !== expected) {
+        throw new Error(`table1.xml: tableColumn ids are not 1..35 (${ids.join(",")}) - cannot claim id ${FOLDER.id}`);
+    }
+    if (new RegExp(`<tableColumn\\b[^>]*\\bname="${FOLDER.name}"`).test(out)) {
+        throw new Error(`table1.xml: a column named ${JSON.stringify(FOLDER.name)} already exists`);
+    }
+    const uid = `{00000000-0010-0000-0000-0000${FOLDER.id.toString(16).toUpperCase().padStart(2, "0")}000000}`;
+    out = replaceExactly(out, "</tableColumns>",
+        `<tableColumn id="${FOLDER.id}" xr3:uid="${uid}" name="${xmlEscape(FOLDER.name)}"/></tableColumns>`,
+        1, "table1.xml append Folder");
+    out = replaceExactly(out, '<tableColumns count="35">', '<tableColumns count="36">', 1, "table1.xml tableColumns count");
 
     return out;
 }
@@ -308,7 +352,7 @@ function cellStyleAttrs(cellXml) {
  * date), the twelve surviving formulas REGENERATED FROM table1.xml so the two can never
  * disagree, and nothing at all in the five Option-D columns.
  */
-function transformCuadro(xml, tableXml) {
+function transformCuadro(xml, tableXml, folderLabelIndex) {
     const start = xml.indexOf("<sheetData>");
     const end = xml.indexOf("</sheetData>");
     if (start < 0 || end < 0) throw new Error("sheet4.xml: no <sheetData>");
@@ -323,7 +367,11 @@ function transformCuadro(xml, tableXml) {
     if (headerCells.length !== 35) {
         throw new Error(`sheet4.xml: header row keeps ${headerCells.length} cells, expected 35`);
     }
-    const headerOpen = /^<row\b[^>]*>/.exec(header)[0].replace(/spans="[^"]*"/, 'spans="1:35"');
+    // The Folder header goes where the "a" was. Its text MUST equal the tableColumn name
+    // or Excel repairs the table on open. No s attribute, like its neighbour AI1.
+    if (!Number.isInteger(folderLabelIndex)) throw new Error("sheet4.xml: no shared-string index for the Folder header");
+    headerCells.push(`<c r="${FOLDER.col}1" t="s"><v>${folderLabelIndex}</v></c>`);
+    const headerOpen = /^<row\b[^>]*>/.exec(header)[0].replace(/spans="[^"]*"/, 'spans="1:36"');
     header = `${headerOpen}${headerCells.join("")}</row>`;
 
     // -- specimen row: styles from the original row 2, formulas from table1.xml.
@@ -349,14 +397,23 @@ function transformCuadro(xml, tableXml) {
             : `<f>${f.escaped}</f>`;
         specimenCells.push(`<c r="${c.col}2"${attrs}>${fTag}</c>`);
     }
-    const specimenOpen = /^<row\b[^>]*>/.exec(rows[1])[0].replace(/spans="[^"]*"/, 'spans="1:35"');
+    // Folder: no <f>, no <v>. Styled like B (EMPRESA), the plainest text data column, so a
+    // written folder name renders like every other text cell in the row.
+    specimenCells.push(`<c r="${FOLDER.col}2"${styleByColumn.get("B") || ""}/>`);
+    const specimenOpen = /^<row\b[^>]*>/.exec(rows[1])[0].replace(/spans="[^"]*"/, 'spans="1:36"');
     const specimen = `${specimenOpen}${specimenCells.join("")}</row>`;
 
     let out = xml.slice(0, start) + `<sheetData>${header}${specimen}</sheetData>` + xml.slice(end + "</sheetData>".length);
 
-    // The sheet no longer extends past AI2; leaving AU8824 makes Excel reserve the old
+    // Folder's width. <cols> must stay sorted and non-overlapping: AJ (36) goes directly
+    // before the AK..AP entry (37-42), which survives harmlessly from the old helpers.
+    out = replaceExactly(out, '<col min="37" max="42" width="11.42578125" customWidth="1"/>',
+        `<col min="${FOLDER.number}" max="${FOLDER.number}" width="${FOLDER.width}" customWidth="1"/>` +
+        '<col min="37" max="42" width="11.42578125" customWidth="1"/>', 1, "sheet4.xml Folder width");
+
+    // The sheet no longer extends past AJ2; leaving AU8824 makes Excel reserve the old
     // rectangle and reintroduces the ghost-row footprint this task removes.
-    out = replaceExactly(out, '<dimension ref="A1:AU8824"/>', `<dimension ref="A1:AI${TABLE_LAST_ROW}"/>`, 1, "sheet4.xml dimension");
+    out = replaceExactly(out, '<dimension ref="A1:AU8824"/>', `<dimension ref="A1:${FOLDER.col}${TABLE_LAST_ROW}"/>`, 1, "sheet4.xml dimension");
     // The saved view pointed at rows 12/13 of the deleted block.
     out = replaceExactly(out, '<pane ySplit="1" topLeftCell="A12"', '<pane ySplit="1" topLeftCell="A2"', 1, "sheet4.xml pane");
     out = replaceExactly(out, 'activeCell="C13" sqref="C13"', 'activeCell="A2" sqref="A2"', 1, "sheet4.xml selection");
@@ -440,13 +497,20 @@ function transformSharedStrings(xml, hoja1Xml, report) {
         out = out.slice(0, span.start) + edits.get(index) + out.slice(span.end);
     }
 
-    // 3c. Append the three period labels. Appending never renumbers an existing index.
+    // 3c. Append the three period labels, then the Folder header. Appending never
+    //     renumbers an existing index. Folder must not already be an entry, or
+    //     uniqueCount would overstate the table.
+    if (spans.some(sp => sharedItemText(sp.xml) === FOLDER.name)) {
+        throw new Error(`sharedStrings.xml: ${JSON.stringify(FOLDER.name)} already present - would duplicate an entry`);
+    }
     const firstNewIndex = spans.length;
-    const appended = PERIOD_NAMES.map(p => siElement(p.name)).join("");
+    const labels = [...PERIOD_NAMES.map(p => p.name), FOLDER.name];
+    const appended = labels.map(siElement).join("");
     out = replaceExactly(out, "</sst>", `${appended}</sst>`, 1, "sharedStrings append");
-    out = replaceRegexExactly(out, /uniqueCount="(\d+)"/, (_, n) => `uniqueCount="${Number(n) + PERIOD_NAMES.length}"`, 1, "sharedStrings uniqueCount");
+    out = replaceRegexExactly(out, /uniqueCount="(\d+)"/, (_, n) => `uniqueCount="${Number(n) + labels.length}"`, 1, "sharedStrings uniqueCount");
 
     report.periodLabelIndices = PERIOD_NAMES.map((p, i) => ({ name: p.name, index: firstNewIndex + i }));
+    report.folderLabelIndex = firstNewIndex + PERIOD_NAMES.length;
     return out;
 }
 
@@ -505,7 +569,7 @@ function transformWorkbook(xml) {
 
 async function build(inputPath, outputPath) {
     const source = await JSZip.loadAsync(fs.readFileSync(inputPath));
-    const report = { lookupTrimmed: [], junkBlanked: [], periodLabelIndices: [] };
+    const report = { lookupTrimmed: [], junkBlanked: [], periodLabelIndices: [], folderLabelIndex: null };
 
     const read = async name => {
         const file = source.file(name);
@@ -513,10 +577,11 @@ async function build(inputPath, outputPath) {
         return file.async("string");
     };
 
+    // Shared strings run before Cuadro: the Folder header cell needs its sst index.
     const tableXml = transformTable(await read("xl/tables/table1.xml"));
-    const cuadroXml = transformCuadro(await read("xl/worksheets/sheet4.xml"), tableXml);
     const hoja1Raw = await read("xl/worksheets/sheet3.xml");
     const sharedXml = transformSharedStrings(await read("xl/sharedStrings.xml"), hoja1Raw, report);
+    const cuadroXml = transformCuadro(await read("xl/worksheets/sheet4.xml"), tableXml, report.folderLabelIndex);
     const hoja1Xml = transformHoja1(hoja1Raw, report.periodLabelIndices);
     const workbookXml = transformWorkbook(await read("xl/workbook.xml"));
 
@@ -601,6 +666,24 @@ async function verify(inputPath, outputPath, report) {
         if (tableColumnName(el) !== c.name) throw new Error(`verify: id=${c.id} name drifted`);
     }
 
+    // Folder: present, LAST, formula-free, and the 36th column.
+    const folderEl = tableColumnById(tableXml, FOLDER.id);
+    if (tableColumnName(folderEl) !== FOLDER.name) throw new Error(`verify: id=${FOLDER.id} is not ${FOLDER.name}`);
+    if (folderEl.includes("<calculatedColumnFormula")) throw new Error(`verify: ${FOLDER.name} carries a calculatedColumnFormula`);
+    const allCols = tableXml.match(/<tableColumn\b[\s\S]*?(?:\/>|<\/tableColumn>)/g) || [];
+    if (allCols.length !== 36) throw new Error(`verify: Tabla2 has ${allCols.length} columns, expected 36`);
+    if (tableColumnName(allCols[allCols.length - 1]) !== FOLDER.name) throw new Error(`verify: ${FOLDER.name} is not the last column`);
+    if (!/<tableColumns count="36">/.test(tableXml)) throw new Error("verify: tableColumns count is not 36");
+    const cuadroAfter = await after.file("xl/worksheets/sheet4.xml").async("string");
+    const sharedAfter = await after.file("xl/sharedStrings.xml").async("string");
+    const h = new RegExp(`<c r="${FOLDER.col}1"[^>]*t="s"[^>]*><v>(\\d+)</v></c>`).exec(cuadroAfter);
+    if (!h) throw new Error(`verify: ${FOLDER.col}1 is not a shared-string header`);
+    const headerText = sharedItemText(sharedItemSpans(sharedAfter)[Number(h[1])].xml);
+    if (headerText !== FOLDER.name) throw new Error(`verify: ${FOLDER.col}1 reads ${JSON.stringify(headerText)}, expected ${FOLDER.name}`);
+    if (!new RegExp(`<col min="${FOLDER.number}" max="${FOLDER.number}" width="${FOLDER.width}" customWidth="1"/>`).test(cuadroAfter)) {
+        throw new Error(`verify: ${FOLDER.col} has no width of ${FOLDER.width}`);
+    }
+
     const names = new Set(Object.keys(after.files));
     const types = await after.file("[Content_Types].xml").async("string");
     for (const m of types.matchAll(/<Override PartName="\/([^"]+)"/g)) {
@@ -653,4 +736,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { build, COMPUTED_COLUMNS, RAW_COLUMNS, PERIOD_NAMES, JUNK_STRINGS, REPAIRED_FORMULAS, TABLE_LAST_ROW };
+module.exports = { build, COMPUTED_COLUMNS, RAW_COLUMNS, FOLDER, PERIOD_NAMES, JUNK_STRINGS, REPAIRED_FORMULAS, TABLE_LAST_ROW };

@@ -191,9 +191,13 @@ test("the five Option-D columns lost their calculatedColumnFormula, the other tw
         }
     }
 
-    // Every column still declared, and still 35 of them.
-    assert.match(table, /<tableColumns count="35">/);
-    assert.equal((table.match(/<tableColumn /g) || []).length, 35);
+    // Every original column still declared, plus Folder appended: 36.
+    assert.match(table, /<tableColumns count="36">/);
+    const cols = table.match(/<tableColumn [^>]*?(?:\/>|>)/g) || [];
+    assert.equal(cols.length, 36);
+    // Folder is LAST (positional pivot-cache safety), id 36, and carries no formula.
+    assert.match(cols[cols.length - 1], /\bid="36"[^>]*\bname="Folder"/);
+    assert.equal(calculatedFormula(table, 36), null, "Folder carries a calculatedColumnFormula");
 });
 
 test("the five Option-D columns carry no <f> in Cuadro, and the twelve survivors carry exactly one", async () => {
@@ -258,16 +262,16 @@ test("all four Tabla2 refs moved together to a table with no ghost rows", async 
     const { table, cuadro } = await parts();
     const n = TABLE_LAST_ROW;
 
-    assert.match(table, new RegExp(`name="Tabla2" displayName="Tabla2" ref="A1:AI${n}"`));
-    assert.match(table, new RegExp(`<autoFilter ref="A1:AI${n}"`));
-    assert.match(table, new RegExp(`<sortState ref="A2:AI${n}"`));
+    assert.match(table, new RegExp(`name="Tabla2" displayName="Tabla2" ref="A1:AJ${n}"`));
+    assert.match(table, new RegExp(`<autoFilter ref="A1:AJ${n}"`));
+    assert.match(table, new RegExp(`<sortState ref="A2:AJ${n}"`));
     assert.match(table, new RegExp(`<sortCondition ref="C1:C${n}"/>`));
     assert.ok(!table.includes("8824"), "an 8824 ref survived in table1.xml");
 
     // The sheet matches the table: header row + one specimen data row and nothing else.
     const rows = cuadro.match(/<row\b[^>]*\/>|<row\b[^>]*>[\s\S]*?<\/row>/g) || [];
     assert.equal(rows.length, 2);
-    assert.match(cuadro, new RegExp(`<dimension ref="A1:AI${n}"/>`));
+    assert.match(cuadro, new RegExp(`<dimension ref="A1:AJ${n}"/>`));
     // Still one tablePart, still pointing at table1.xml through rId4.
     assert.match(cuadro, /<tableParts count="1"><tablePart r:id="rId4"\/><\/tableParts>/);
 });
@@ -291,14 +295,26 @@ test("the specimen row carries the raw columns as empty, styled cells", async ()
     assert.match(xf, /numFmtId="14"/, "cell style 4 is no longer the short date format");
 });
 
-test("the manual date-repair helpers, AJ1 and the stale filter database are gone", async () => {
-    const { cuadro, workbook } = await parts();
+test("the manual date-repair helpers, AJ1's \"a\" and the stale filter database are gone", async () => {
+    const { cuadro, workbook, shared } = await parts();
 
     for (const row of [1, 2]) {
-        for (const col of ["AJ", "AK", "AL", "AM", "AN", "AO", "AP"]) {
+        for (const col of ["AK", "AL", "AM", "AN", "AO", "AP"]) {
             assert.ok(!rowCells(cuadro, row).has(col), `${col}${row} survives`);
         }
     }
+    // AJ is re-used, deliberately, by Folder. The old junk header "a" must still be gone:
+    // assert what AJ1 IS rather than merely that it exists, so "a" cannot sneak back.
+    const sst = (shared.match(/<si>[\s\S]*?<\/si>|<si\/>/g) || [])
+        .map(si => (si.match(/<t[^>]*>([\s\S]*?)<\/t>/g) || []).map(t => t.replace(/<[^>]*>/g, "")).join(""));
+    const aj1 = rowCells(cuadro, 1).get("AJ");
+    assert.ok(aj1, "AJ1 (the Folder header) is missing");
+    assert.equal(sst[Number(/<v>(\d+)<\/v>/.exec(aj1)[1])], "Folder", "AJ1 must read Folder, not the old \"a\"");
+    const aj2 = rowCells(cuadro, 2).get("AJ");
+    assert.ok(aj2, "AJ2 (the Folder specimen) is missing");
+    assert.ok(!/<f\b/.test(aj2) && !/<v>/.test(aj2), `AJ2 must be an empty specimen, found ${aj2}`);
+    // ...and AJ has a real width - the default 11.43 clips real folder names.
+    assert.match(cuadro, /<col min="36" max="36" width="32" customWidth="1"\/>/);
     assert.ok(!cuadro.includes("LEFT(Tabla2"), "the LEFT() date helper survives");
     assert.ok(!cuadro.includes("MID(Tabla2"), "the MID() date helper survives");
     assert.ok(!cuadro.includes("RIGHT(Tabla2"), "the RIGHT() date helper survives");
@@ -466,9 +482,10 @@ test("the nine sheets and their visibility are unchanged", async () => {
 test("template-v2.xlsx opens with SheetJS", () => {
     const wb = XLSX.readFile(V2);
     assert.equal(wb.SheetNames.length, 9);
-    assert.equal(wb.Sheets.Cuadro["!ref"], `A1:AI${TABLE_LAST_ROW}`);
+    assert.equal(wb.Sheets.Cuadro["!ref"], `A1:AJ${TABLE_LAST_ROW}`);
     assert.equal(wb.Sheets.Cuadro.A1.v, "RUC");
     assert.equal(wb.Sheets.Cuadro.AI1.v, "Altas");
+    assert.equal(wb.Sheets.Cuadro.AJ1.v, "Folder");
     assert.equal(wb.Sheets.Cuadro.V2, undefined, "the Edad specimen cell should be empty");
 });
 
