@@ -25,6 +25,17 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
+// This file runs against its OWN temp root. node --test runs test files concurrently, each in
+// its own process, and the run/cli/server tests create and remove run directories under the
+// shared default TMP_ROOT. "revisar no escribe nada" snapshots TMP_ROOT before and after, so
+// another file's run directory appearing mid-test failed it although review wrote nothing -
+// an intermittent failure in the suite that also gates deploy.yml. The assertion is unchanged
+// and exactly as strict; it simply no longer sees other files' work. Must be set before
+// anything loads config.js, which reads TMP_ROOT once, at require time.
+const TMP_ROOT_PRIVADO = fs.mkdtempSync(path.join(os.tmpdir(), "subcontratistas-review-test-"));
+process.env.TMP_ROOT = TMP_ROOT_PRIVADO;
+test.after(() => fs.rmSync(TMP_ROOT_PRIVADO, { recursive: true, force: true }));
+
 const { createServer } = require("../server");
 const { reviewWorkbook, subcontratistaFromFilename } = require("../pipeline/review");
 const config = require("../config");
